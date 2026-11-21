@@ -416,15 +416,19 @@ type otlpEvent struct {
 }
 
 type otlpCompleteness struct {
-	SourceHandle            string `json:"source_handle"`
-	SequenceEpoch           string `json:"sequence_epoch"`
-	LastEmitted             string `json:"last_emitted"`
-	CompleteThrough         string `json:"complete_through"`
-	AcknowledgedFilterEpoch string `json:"acknowledged_filter_epoch"`
-	ClockDomainID           string `json:"clock_domain_id"`
-	OccurrenceNS            string `json:"occurrence_ns"`
-	UncertaintyNanoseconds  string `json:"uncertainty_nanoseconds"`
-	Activity                string `json:"activity"`
+	SourceHandle            string  `json:"source_handle"`
+	SequenceEpoch           string  `json:"sequence_epoch"`
+	LastEmitted             string  `json:"last_emitted"`
+	CompleteThrough         string  `json:"complete_through"`
+	AcknowledgedFilterEpoch string  `json:"acknowledged_filter_epoch"`
+	ClockDomainID           string  `json:"clock_domain_id"`
+	OccurrenceNS            string  `json:"occurrence_ns"`
+	UncertaintyNanoseconds  string  `json:"uncertainty_nanoseconds"`
+	Activity                string  `json:"activity"`
+	PredecessorEpoch        *string `json:"predecessor_epoch"`
+	SealedAtNS              *string `json:"sealed_at_ns"`
+	Superseded              *bool   `json:"superseded"`
+	Attempted               *string `json:"attempted"`
 }
 
 type otlpVerdict struct {
@@ -676,6 +680,34 @@ func assertCompletenessGolden(t *testing.T, id string, body []byte, want *otlpCo
 	}
 	if activityToken(signal.GetActivity()) != want.Activity {
 		t.Fatalf("%s: activity %s", id, signal.GetActivity())
+	}
+	assertEpochChain(t, id, signal, want)
+}
+
+// assertEpochChain pins the four epoch-chain fields: a key the case lists must decode to that
+// value, and a key it omits must be absent from the wire (the legacy encoding).
+func assertEpochChain(t *testing.T, id string, signal *modelv1.ProducerCompletenessSignal, want *otlpCompleteness) {
+	t.Helper()
+	if (want.PredecessorEpoch != nil) != (signal.PredecessorEpoch != nil) ||
+		want.PredecessorEpoch != nil && strconv.FormatUint(signal.GetPredecessorEpoch(), 10) != *want.PredecessorEpoch {
+		t.Fatalf("%s: predecessor_epoch", id)
+	}
+	if (want.Attempted != nil) != (signal.Attempted != nil) ||
+		want.Attempted != nil && strconv.FormatUint(signal.GetAttempted(), 10) != *want.Attempted {
+		t.Fatalf("%s: attempted", id)
+	}
+	if (want.Superseded != nil) != (signal.Superseded != nil) ||
+		want.Superseded != nil && signal.GetSuperseded() != *want.Superseded {
+		t.Fatalf("%s: superseded", id)
+	}
+	if (want.SealedAtNS != nil) != (signal.SealedAt != nil) {
+		t.Fatalf("%s: sealed_at presence", id)
+	}
+	if want.SealedAtNS != nil {
+		sealed, ok := new(big.Int).SetString(*want.SealedAtNS, 10)
+		if !ok || int128codec.ToBigInt(signal.GetSealedAt().GetNanoseconds()).Cmp(sealed) != 0 {
+			t.Fatalf("%s: sealed_at", id)
+		}
 	}
 }
 

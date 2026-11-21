@@ -231,7 +231,15 @@ func runSequenceScenario(t *testing.T, tc sequenceCase) {
 	for index, step := range tc.Steps {
 		label := fmt.Sprintf("step %d (%s)", index, step.Op)
 		switch step.Op {
-		case "allocate":
+		case "attempt":
+			// A hook entry that fails before Allocate: counted, never allocated (C1).
+			allocator.NoteAttempt()
+		case "allocate", "allocate_pending":
+			// The hook counts its entry first (C1), then allocates. allocate_pending is the
+			// Allocate half of an entry an earlier `attempt` step already counted.
+			if step.Op == "allocate" {
+				allocator.NoteAttempt()
+			}
 			slot, err := allocator.Allocate()
 			if step.ExpectError != "" {
 				var sequence *emission.SequenceError
@@ -283,6 +291,10 @@ func runSequenceScenario(t *testing.T, tc sequenceCase) {
 			if err := json.Unmarshal(step.Expect, &want); err != nil {
 				t.Fatal(err)
 			}
+			var wantRaw []map[string]json.RawMessage
+			if err := json.Unmarshal(step.Expect, &wantRaw); err != nil {
+				t.Fatal(err)
+			}
 			if len(sent) != len(want) || len(reports) != len(sent) {
 				t.Fatalf("%s: sent %d signals, want %d", label, len(sent), len(want))
 			}
@@ -291,6 +303,7 @@ func runSequenceScenario(t *testing.T, tc sequenceCase) {
 					t.Fatalf("%s: report %d = %+v", label, i, reports[i])
 				}
 				expectSequenceSignal(t, fmt.Sprintf("%s signal %d", label, i), sent[i], expected)
+				expectChainFields(t, fmt.Sprintf("%s signal %d", label, i), sent[i], wantRaw[i])
 				if got := restatesPrevious(t, sent[i], previous); got != expected.RestatesPrevious {
 					t.Fatalf("%s signal %d: restates_previous = %v", label, i, got)
 				}
@@ -379,6 +392,59 @@ func expectSequenceSignal(t *testing.T, label string, sent *modelv1.ProducerComp
 		}
 		if got := int128codec.ToBigInt(check.time.GetNanoseconds()).String(); got != check.want {
 			t.Fatalf("%s: nanoseconds %s, want %s", label, got, check.want)
+		}
+	}
+}
+
+// expectChainFields asserts the epoch-chain fields (wire fields 8-11) a vector
+// lists: sealed_at_ns and predecessor_epoch are null when the field must be
+// absent, and superseded false means absent. Unlisted fields are not asserted.
+func expectChainFields(t *testing.T, label string, sent *modelv1.ProducerCompletenessSignal, want map[string]json.RawMessage) {
+	t.Helper()
+	encoded, err := proto.Marshal(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded modelv1.ProducerCompletenessSignal
+	if err := proto.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	optional := func(key string) (listed bool, value *uint64) {
+		raw, listed := want[key]
+		if !listed {
+			return false, nil
+		}
+		var text *string
+		if err := json.Unmarshal(raw, &text); err != nil {
+			t.Fatalf("%s: %s: %v", label, key, err)
+		}
+		return true, optionalUint(t, text)
+	}
+	same := func(got, want *uint64) bool { return (got == nil) == (want == nil) && (got == nil || *got == *want) }
+	if listed, value := optional("attempted"); listed && !same(decoded.Attempted, value) {
+		t.Fatalf("%s: attempted = %v, want %v", label, decoded.Attempted, value)
+	}
+	if listed, value := optional("predecessor_epoch"); listed && !same(decoded.PredecessorEpoch, value) {
+		t.Fatalf("%s: predecessor_epoch = %v, want %v", label, decoded.PredecessorEpoch, value)
+	}
+	if listed, value := optional("sealed_at_ns"); listed {
+		if (decoded.SealedAt == nil) != (value == nil) {
+			t.Fatalf("%s: sealed_at = %v, want %v", label, decoded.SealedAt, value)
+		}
+		if value != nil {
+			if decoded.SealedAt.GetClockDomainId() != "unix" || decoded.SealedAt.GetUncertaintyNanoseconds() != 0 ||
+				int128codec.ToBigInt(decoded.SealedAt.GetNanoseconds()).String() != strconv.FormatUint(*value, 10) {
+				t.Fatalf("%s: sealed_at = %v, want %d", label, decoded.SealedAt, *value)
+			}
+		}
+	}
+	if raw, listed := want["superseded"]; listed {
+		var superseded bool
+		if err := json.Unmarshal(raw, &superseded); err != nil {
+			t.Fatal(err)
+		}
+		if (decoded.Superseded != nil) != superseded || (superseded && !decoded.GetSuperseded()) {
+			t.Fatalf("%s: superseded = %v, want %v", label, decoded.Superseded, superseded)
 		}
 	}
 }

@@ -155,7 +155,7 @@ func TestSequenceDeclareSealsAndTheNextAllocationRolls(t *testing.T) {
 		t.Fatalf("declaration() sealed: %+v", got)
 	}
 	allocator.MarkExported(emission.Slot{Epoch: epochE, Number: 2})
-	if declared := allocator.Declare(); declared.LastEmitted != 2 || declared.CompleteThrough != 2 || declared.Previous != nil {
+	if declared := allocator.Declare(0); declared.LastEmitted != 2 || declared.CompleteThrough != 2 || declared.Previous != nil {
 		t.Fatalf("declare = %+v", declared)
 	}
 	if allocator.Epoch() != epochE {
@@ -165,12 +165,14 @@ func TestSequenceDeclareSealsAndTheNextAllocationRolls(t *testing.T) {
 		t.Fatalf("rolled slot = %+v", got)
 	}
 	declared := allocator.Declaration()
-	if declared.Previous == nil || *declared.Previous != (otlp.EpochDeclaration{Epoch: epochE, LastEmitted: 2, CompleteThrough: 2}) {
+	zero := int64(0)
+	if p := declared.Previous; p == nil || p.Epoch != epochE || p.LastEmitted != 2 || p.CompleteThrough != 2 ||
+		p.Attempted != 2 || p.PredecessorEpoch != nil || p.SealedAt == nil || *p.SealedAt != zero || !p.Superseded {
 		t.Fatalf("previous = %+v", declared.Previous)
 	}
 	clock.set(int64(epochE + 60_000))
 	allocator.MarkExported(emission.Slot{Epoch: epochE + 1, Number: 1})
-	allocator.Declare()
+	allocator.Declare(0)
 	if got := allocate(t, allocator); got.Epoch != epochE+60_000 {
 		t.Fatalf("roll takes the clock when ahead: %+v", got)
 	}
@@ -179,12 +181,12 @@ func TestSequenceDeclareSealsAndTheNextAllocationRolls(t *testing.T) {
 func TestSequenceOpenDeclareDoesNotSealButAFreshEpochDoes(t *testing.T) {
 	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
 	allocate(t, allocator)
-	allocator.Declare()
+	allocator.Declare(0)
 	if got := allocate(t, allocator); got.Epoch != epochE || got.Number != 2 {
 		t.Fatalf("open declare sealed: %+v", got)
 	}
 	fresh := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
-	if declared := fresh.Declare(); declared.LastEmitted != 0 || declared.CompleteThrough != 0 {
+	if declared := fresh.Declare(0); declared.LastEmitted != 0 || declared.CompleteThrough != 0 {
 		t.Fatalf("fresh = %+v", declared)
 	}
 	if got := allocate(t, fresh); got.Epoch != epochE+1 {
@@ -194,7 +196,7 @@ func TestSequenceOpenDeclareDoesNotSealButAFreshEpochDoes(t *testing.T) {
 
 func TestSequenceRefusesToWrap(t *testing.T) {
 	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, ptr(emission.SequenceMax), nil)
-	allocator.Declare()
+	allocator.Declare(0)
 	if _, err := allocator.Allocate(); sequenceCode(err) != emission.SequenceOverflow {
 		t.Fatalf("err = %v", err)
 	}
@@ -220,7 +222,7 @@ func TestSequenceConcurrentAllocateAndDeclare(t *testing.T) {
 				return
 			default:
 			}
-			declared := allocator.Declare()
+			declared := allocator.Declare(0)
 			if declared.CompleteThrough == declared.LastEmitted {
 				closedMu.Lock()
 				closed[declared.Epoch] = true
@@ -276,4 +278,235 @@ func expectDeclared(t *testing.T, allocator *emission.SequenceAllocator, last, c
 	if declared.LastEmitted != last || declared.CompleteThrough != complete {
 		t.Fatalf("declared (%d, %d), want (%d, %d)", declared.LastEmitted, declared.CompleteThrough, last, complete)
 	}
+}
+
+// Epoch-chain obligations C1-C7 of formal/wire-spec.md (ADR-0024 amendment).
+
+func TestEpochChainRollLinksPredecessorAndKeepsTheClosingDeclaration(t *testing.T) {
+	clock := &manualClock{ms: int64(epochE)}
+	allocator := newAllocator(t, clock, nil, nil)
+	first := allocate(t, allocator)
+	allocator.MarkExported(first)
+	closed := allocator.Declare(1_000) // C2: the sealing declaration
+	if closed.SealedAt == nil || *closed.SealedAt != 1_000 || closed.PredecessorEpoch != nil {
+		t.Fatalf("closing declaration = %+v", closed)
+	}
+	second := allocate(t, allocator) // C3: the roll
+	if second.Epoch <= first.Epoch {
+		t.Fatalf("epoch did not grow: %+v", second)
+	}
+	declared := allocator.Declaration()
+	if declared.PredecessorEpoch == nil || *declared.PredecessorEpoch != first.Epoch || declared.SealedAt != nil || declared.Superseded {
+		t.Fatalf("second epoch = %+v", declared.EpochDeclaration)
+	}
+	p := declared.Previous
+	if p == nil || !p.Superseded || p.Epoch != first.Epoch || p.SealedAt == nil || *p.SealedAt != 1_000 ||
+		p.PredecessorEpoch != nil || p.LastEmitted != 1 || p.CompleteThrough != 1 || p.Attempted != 1 {
+		t.Fatalf("previous = %+v", p)
+	}
+	// Sealing the second epoch later, and rolling a third, keeps the chain walkable.
+	allocator.MarkExported(second)
+	allocator.Declare(2_000)
+	third := allocate(t, allocator)
+	chain := allocator.Declaration()
+	if *chain.PredecessorEpoch != second.Epoch || *chain.Previous.PredecessorEpoch != first.Epoch || third.Epoch <= second.Epoch {
+		t.Fatalf("chain = %+v / %+v", chain.EpochDeclaration, chain.Previous)
+	}
+}
+
+func TestEpochChainResendReturnsTheOriginalValuesEveryTime(t *testing.T) {
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	allocator.NoteAttempt()
+	allocator.MarkExported(allocate(t, allocator))
+	allocator.Declare(1_000)
+	allocator.Declare(9_000) // an idle re-declaration must not move sealed_at (C2, C3)
+	allocator.NoteAttempt()
+	allocate(t, allocator)
+	for i := int64(0); i < 3; i++ {
+		allocator.Declare(10_000 + i)
+		p := allocator.Declaration().Previous
+		if p == nil || *p.SealedAt != 1_000 || p.Attempted != 1 || p.LastEmitted != 1 || p.CompleteThrough != 1 || !p.Superseded {
+			t.Fatalf("re-send %d = %+v", i, p)
+		}
+	}
+}
+
+func TestEpochChainSealedAtIsConstantAcrossIdleRedeclarations(t *testing.T) {
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	if open := allocator.Declare(0); open.SealedAt == nil {
+		t.Fatal("a fresh empty epoch closes on its first declaration")
+	}
+	first := *allocator.Declare(5).SealedAt
+	for at := int64(10); at < 50; at += 10 {
+		if got := allocator.Declare(at).SealedAt; got == nil || *got != first {
+			t.Fatalf("sealed_at moved: %v want %d", got, first)
+		}
+	}
+	// An open epoch carries no sealed_at.
+	open := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	open.NoteAttempt()
+	allocate(t, open)
+	if declared := open.Declare(7); declared.SealedAt != nil {
+		t.Fatalf("open epoch sealed_at = %d", *declared.SealedAt)
+	}
+}
+
+func TestEpochChainAttemptedCountsHookEntriesBeforeAllocation(t *testing.T) {
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	allocator.NoteAttempt()
+	allocate(t, allocator)
+	allocator.NoteAttempt() // a hook entry that fails before Allocate: the lost attempt
+	allocator.NoteAttempt()
+	declared := allocator.Declaration()
+	if declared.LastEmitted != 1 || declared.Attempted != 3 {
+		t.Fatalf("attempted %d must exceed last_emitted %d", declared.Attempted, declared.LastEmitted)
+	}
+	// Allocate itself never counts.
+	allocate(t, allocator)
+	if got := allocator.Declaration().Attempted; got != 3 {
+		t.Fatalf("Allocate counted an attempt: %d", got)
+	}
+}
+
+func TestEpochChainLostAttemptAcrossASealRollsAndIsCountedInTheNewEpoch(t *testing.T) {
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	allocator.NoteAttempt()
+	slot := allocate(t, allocator)
+	allocator.MarkExported(slot)
+	allocator.Declare(1_000) // sealed: attempted == last_emitted == 1
+	allocator.NoteAttempt()  // C1: rolls like Allocate would, then counts; Allocate never follows
+	declared := allocator.Declaration()
+	if declared.Epoch <= slot.Epoch || declared.LastEmitted != 0 || declared.Attempted != 1 {
+		t.Fatalf("lost attempt = %+v", declared.EpochDeclaration)
+	}
+	if declared.PredecessorEpoch == nil || *declared.PredecessorEpoch != slot.Epoch {
+		t.Fatalf("predecessor = %v", declared.PredecessorEpoch)
+	}
+	if p := declared.Previous; p == nil || p.Attempted != 1 || p.LastEmitted != 1 || *p.SealedAt != 1_000 {
+		t.Fatalf("sealed epoch must stay intact: %+v", p)
+	}
+}
+
+// C2 amended 2026-11-15: an epoch seals only when attempted == last_emitted.
+
+func TestEpochChainHeartbeatBetweenNoteAttemptAndAllocateDoesNotSeal(t *testing.T) {
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	allocator.NoteAttempt() // a hook entry begun, Allocate pending
+	during := allocator.Declare(1_000)
+	if during.SealedAt != nil || during.Attempted != 1 || during.LastEmitted != 0 || during.CompleteThrough != 0 {
+		t.Fatalf("declaration between NoteAttempt and Allocate = %+v", during.EpochDeclaration)
+	}
+	slot, err := allocator.Allocate()
+	if err != nil || slot.Epoch != during.Epoch {
+		t.Fatalf("the pending Allocate left the epoch: %+v, %v", slot, err)
+	}
+	if after := allocator.Declare(2_000); after.SealedAt != nil {
+		t.Fatalf("sealed with a slot in flight: %+v", after.EpochDeclaration)
+	}
+}
+
+func TestEpochChainStaysOpenWithCompleteThroughEqualLastWhileAttemptedAboveLast(t *testing.T) {
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	allocator.NoteAttempt()
+	first := allocate(t, allocator)
+	allocator.NoteAttempt() // second entry pending
+	allocator.MarkExported(first)
+	open := allocator.Declare(1_000)
+	if open.CompleteThrough != 1 || open.LastEmitted != 1 || open.Attempted != 2 || open.SealedAt != nil {
+		t.Fatalf("open row = %+v", open.EpochDeclaration)
+	}
+	second, err := allocator.Allocate()
+	if err != nil || second != (emission.Slot{Epoch: first.Epoch, Number: 2}) {
+		t.Fatalf("second slot = %+v, %v", second, err)
+	}
+	// The epoch seals on the first declaration after the pending Allocate completed.
+	allocator.MarkExported(second)
+	closed := allocator.Declare(3_000)
+	if closed.SealedAt == nil || *closed.SealedAt != 3_000 || closed.Attempted != closed.LastEmitted {
+		t.Fatalf("closing row = %+v", closed.EpochDeclaration)
+	}
+}
+
+func TestEpochChainALostAttemptKeepsTheEpochOpenSoASealedEpochNeverHasAttemptedAboveLast(t *testing.T) {
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	allocator.NoteAttempt()
+	slot := allocate(t, allocator)
+	allocator.NoteAttempt() // fails before Allocate, forever
+	allocator.MarkExported(slot)
+	for range 3 {
+		d := allocator.Declare(1_000)
+		if d.SealedAt != nil || d.Attempted <= d.LastEmitted {
+			t.Fatalf("lost attempt sealed or vanished: %+v", d.EpochDeclaration)
+		}
+	}
+}
+
+func TestEpochChainAnIdleEpochWithNoAttemptsStillSeals(t *testing.T) {
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	if d := allocator.Declare(5); d.SealedAt == nil || *d.SealedAt != 5 {
+		t.Fatalf("idle epoch not sealed: %+v", d.EpochDeclaration)
+	}
+}
+
+func TestEpochChainRestartSetsPredecessorOnlyWhenPreviousEpochIsPersisted(t *testing.T) {
+	clock := &manualClock{ms: int64(epochE)}
+	with := newAllocator(t, clock, nil, ptr(uint64(500)))
+	if got := with.Declaration().PredecessorEpoch; got == nil || *got != 500 {
+		t.Fatalf("predecessor = %v", got)
+	}
+	without := newAllocator(t, clock, nil, nil)
+	if got := without.Declaration().PredecessorEpoch; got != nil {
+		t.Fatalf("an unknown predecessor must be absent, got %d", *got)
+	}
+	// C4: attempted is not carried across a restart.
+	old := newAllocator(t, clock, nil, nil)
+	old.NoteAttempt()
+	old.NoteAttempt()
+	restarted := newAllocator(t, clock, nil, ptr(old.Epoch()))
+	if got := restarted.Declaration().Attempted; got != 0 {
+		t.Fatalf("attempted survived a restart: %d", got)
+	}
+}
+
+func TestEpochChainAttemptedNeverFallsBelowLastEmitted(t *testing.T) {
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	allocate(t, allocator) // a host-reserved slot, no NoteAttempt
+	if d := allocator.Declaration(); d.Attempted < d.LastEmitted {
+		t.Fatalf("attempted %d < last_emitted %d", d.Attempted, d.LastEmitted)
+	}
+}
+
+func TestEpochChainNoteAttemptOnAnExhaustedEpochStillCounts(t *testing.T) {
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, ptr(emission.SequenceMax), nil)
+	allocator.Declare(1) // sealed, and no successor epoch exists
+	allocator.NoteAttempt()
+	if got := allocator.Declaration().Attempted; got != 1 {
+		t.Fatalf("attempted = %d", got)
+	}
+}
+
+func TestEpochChainConcurrentNoteAttemptAndDeclareKeepTheInvariant(t *testing.T) {
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	var group sync.WaitGroup
+	for w := 0; w < 6; w++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for i := 0; i < 300; i++ {
+				allocator.NoteAttempt()
+				if i%3 != 0 { // some hook entries fail before Allocate
+					slot, err := allocator.Allocate()
+					if err == nil {
+						allocator.MarkExported(slot)
+					}
+				}
+				d := allocator.Declare(int64(i))
+				if d.Attempted < d.LastEmitted || (d.SealedAt != nil && d.CompleteThrough != d.LastEmitted) {
+					t.Errorf("declaration = %+v", d.EpochDeclaration)
+					return
+				}
+			}
+		}()
+	}
+	group.Wait()
 }

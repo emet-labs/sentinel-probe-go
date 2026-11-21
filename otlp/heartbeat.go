@@ -37,6 +37,16 @@ type FilteredRange struct {
 // EpochDeclaration is what one Sequence Epoch declares.
 type EpochDeclaration struct {
 	Epoch, LastEmitted, CompleteThrough uint64
+	// Attempted is the number of hook entries counted before slot allocation
+	// (never below LastEmitted). Absent on a legacy declaration source.
+	Attempted uint64
+	// PredecessorEpoch is the epoch this one followed, when known.
+	PredecessorEpoch *uint64
+	// SealedAt is the producer instant (Unix nanoseconds) of the first
+	// declaration with CompleteThrough == LastEmitted; nil while open.
+	SealedAt *int64
+	// Superseded marks a re-declaration of an epoch already rolled past.
+	Superseded bool
 }
 
 // SequenceDeclaration is the current epoch's declaration, the slots the
@@ -53,7 +63,9 @@ type DeclarationSource interface {
 	// Declaration is a read-only snapshot.
 	Declaration() SequenceDeclaration
 	// Declare is a snapshot for a signal; it seals the epoch when it is a close.
-	Declare() SequenceDeclaration
+	// reportedAtNanos is the producer_reported_at the signal will carry; a
+	// sealing declaration records it as sealed_at.
+	Declare(reportedAtNanos int64) SequenceDeclaration
 }
 
 // CompletenessReport is one signal a report sent and whether Sentinel accepted it.
@@ -285,15 +297,17 @@ func (h *CompletenessHeartbeat) reportOnce(ctx context.Context) []CompletenessRe
 		h.mu.Unlock()
 		return nil
 	}
-	declared := h.config.Source.Declare()
+	// The instant is fixed before the declaration so a sealing declaration's
+	// sealed_at is exactly its row's producer_reported_at (C2, C7).
+	now := max(h.config.Now().UnixNano(), h.lastReportedAt, h.activitySince)
+	h.lastReportedAt = now
+	declared := h.config.Source.Declare(now)
 	ack := uint64(0)
 	if epoch := h.config.FilterEpoch; epoch != nil {
 		if value := epoch(); value != nil {
 			ack = *value
 		}
 	}
-	now := max(h.config.Now().UnixNano(), h.lastReportedAt, h.activitySince)
-	h.lastReportedAt = now
 	if h.idle && h.idleMark != declaredMark(declared) {
 		h.idle = false
 		h.activitySince = now
@@ -376,6 +390,10 @@ func (h *CompletenessHeartbeat) signal(declared EpochDeclaration, ack uint64, no
 		Activity:                activity,
 		ReportedAtNanos:         now,
 		ActivitySinceNanos:      h.activitySince,
+		Attempted:               &declared.Attempted,
+		PredecessorEpoch:        declared.PredecessorEpoch,
+		SealedAtNanos:           declared.SealedAt,
+		Superseded:              declared.Superseded,
 	})
 }
 
@@ -434,6 +452,12 @@ type CompletenessFields struct {
 	Activity                modelv1.SourceActivityState
 	ReportedAtNanos         int64
 	ActivitySinceNanos      int64
+	// The epoch-chain fields (wire fields 8-11). Nil or false leaves the field
+	// absent, which Sentinel reads as a legacy Probe, never as zero.
+	PredecessorEpoch *uint64
+	SealedAtNanos    *int64
+	Superseded       bool
+	Attempted        *uint64
 }
 
 // BuildCompletenessSignal builds a ProducerCompletenessSignal with
@@ -441,7 +465,7 @@ type CompletenessFields struct {
 // when zero, both times in the unix clock domain with zero uncertainty.
 func BuildCompletenessSignal(fields CompletenessFields) *modelv1.ProducerCompletenessSignal {
 	lastEmitted, completeThrough, ack := fields.LastEmitted, fields.CompleteThrough, fields.AcknowledgedFilterEpoch
-	return &modelv1.ProducerCompletenessSignal{
+	signal := &modelv1.ProducerCompletenessSignal{
 		SequenceEpoch:           fields.SequenceEpoch,
 		LastEmitted:             &lastEmitted,
 		CompleteThrough:         &completeThrough,
@@ -449,7 +473,17 @@ func BuildCompletenessSignal(fields CompletenessFields) *modelv1.ProducerComplet
 		AcknowledgedFilterEpoch: &ack,
 		Activity:                fields.Activity,
 		ActivitySince:           unixTime(fields.ActivitySinceNanos),
+		PredecessorEpoch:        fields.PredecessorEpoch,
+		Attempted:               fields.Attempted,
 	}
+	if fields.SealedAtNanos != nil {
+		signal.SealedAt = unixTime(*fields.SealedAtNanos)
+	}
+	if fields.Superseded {
+		superseded := true
+		signal.Superseded = &superseded
+	}
+	return signal
 }
 
 func unixTime(nanoseconds int64) *modelv1.OccurrenceTime {

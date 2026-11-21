@@ -112,6 +112,19 @@ go heartbeat.Run(ctx) // every 15 s by default
   backwards and never precedes `activity_since`. `DeclareIdle` and `DeclareActive` set the
   activity; the next allocation ends an idle. A regressed acknowledged Filter epoch is
   never sent: `OnError` receives `HeartbeatFilterEpochRegressed`.
+- **Epoch chain.** Every heartbeat row also carries wire fields 8-11 (ADR-0024 amendment,
+  `formal/wire-spec.md`). `attempted` counts hook entries before slot allocation: the span
+  processor calls `NoteAttempt()` first on every `OnStart`, which also performs the roll
+  `Allocate()` would on a sealed epoch, so a hook entry that never allocates leaves
+  `attempted > last_emitted`. `sealed_at` is the instant of the first declaration with
+  `complete_through == last_emitted` with `attempted == last_emitted` (C2 as amended
+  2026-11-15: a heartbeat between `NoteAttempt` and `Allocate` leaves the epoch open) and
+  never moves; a roll sets the new epoch's
+  `predecessor_epoch`, and the previous epoch's re-send carries `superseded`, `sealed_at`
+  and its original counters unchanged. `attempted` is not persisted across a crash;
+  `PreviousEpoch` sets `predecessor_epoch`, and without it the field is absent. Run one
+  allocator per source identity. A host that calls `Allocate()` directly is not counted
+  unless it also calls `NoteAttempt()`; `attempted` is never reported below `last_emitted`.
 - **Stopping.** Cancelling `Run`'s context ends the schedule. `Shutdown` sends one final
   report, which is a close only if nothing is unresolved, then stops. `Stop` makes the
   source go silent and sends nothing more.

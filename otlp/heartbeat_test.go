@@ -10,6 +10,7 @@ import (
 
 	"github.com/emet-labs/sentinel/sdk/go/emission"
 	modelv1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/model/v1"
+	int128codec "github.com/emet-labs/sentinel/sdk/go/int128"
 	"github.com/emet-labs/sentinel/sdk/go/otlp"
 	"google.golang.org/protobuf/proto"
 )
@@ -288,7 +289,7 @@ func TestHeartbeatStopDuringPreviousEpochSuppressesCurrentSignal(t *testing.T) {
 		t.Fatal(err)
 	}
 	allocator.MarkExported(one)
-	allocator.Declare()
+	allocator.Declare(0)
 	if _, err := allocator.Allocate(); err != nil {
 		t.Fatal(err)
 	}
@@ -298,5 +299,145 @@ func TestHeartbeatStopDuringPreviousEpochSuppressesCurrentSignal(t *testing.T) {
 	}
 	if reports := heartbeat.Report(context.Background()); reports != nil {
 		t.Fatalf("report after stop = %+v", reports)
+	}
+}
+
+// Epoch-chain wire fields 8-11 (ADR-0024 amendment, formal/wire-spec.md).
+
+func collectingSend(sent *[]*modelv1.ProducerCompletenessSignal) func(context.Context, *modelv1.ProducerCompletenessSignal) error {
+	return func(_ context.Context, signal *modelv1.ProducerCompletenessSignal) error {
+		*sent = append(*sent, signal)
+		return nil
+	}
+}
+
+func signalNanos(signal *modelv1.ProducerCompletenessSignal) (reported, sealed int64) {
+	reported = int128Nanos(signal.GetProducerReportedAt())
+	if signal.GetSealedAt() != nil {
+		sealed = int128Nanos(signal.GetSealedAt())
+	}
+	return reported, sealed
+}
+
+func int128Nanos(time *modelv1.OccurrenceTime) int64 {
+	return int128codec.ToBigInt(time.GetNanoseconds()).Int64()
+}
+
+func TestHeartbeatEmitsTheFourEpochChainFields(t *testing.T) {
+	var sent []*modelv1.ProducerCompletenessSignal
+	allocator, heartbeat := newHeartbeatFixture(t, otlp.HeartbeatConfig{Send: collectingSend(&sent)})
+	allocator.NoteAttempt()
+	slot, _ := allocator.Allocate()
+	heartbeat.Report(context.Background())
+	open := sent[0]
+	if open.Attempted == nil || *open.Attempted != 1 || open.GetLastEmitted() != 1 || open.SealedAt != nil || open.Superseded != nil || open.PredecessorEpoch != nil {
+		t.Fatalf("open row = %v", open)
+	}
+	allocator.MarkExported(slot)
+	sent = nil
+	heartbeat.Report(context.Background())
+	closed := sent[0]
+	reported, sealed := signalNanos(closed)
+	if closed.SealedAt == nil || sealed != reported || closed.GetAttempted() != 1 {
+		t.Fatalf("closing row = %v", closed)
+	}
+}
+
+// C2 amended: a heartbeat between NoteAttempt and Allocate, and a lost attempt, never seal.
+func TestHeartbeatNeverSealsAnEpochWithAttemptedAboveLastEmitted(t *testing.T) {
+	var sent []*modelv1.ProducerCompletenessSignal
+	allocator, heartbeat := newHeartbeatFixture(t, otlp.HeartbeatConfig{Send: collectingSend(&sent)})
+	allocator.NoteAttempt() // Allocate pending
+	heartbeat.Report(context.Background())
+	if row := sent[0]; row.SealedAt != nil || row.GetAttempted() != 1 || row.GetLastEmitted() != 0 || row.GetCompleteThrough() != 0 {
+		t.Fatalf("row between NoteAttempt and Allocate = %v", row)
+	}
+	slot, _ := allocator.Allocate()
+	allocator.NoteAttempt() // a hook entry that never reaches Allocate
+	allocator.MarkExported(slot)
+	sent = nil
+	heartbeat.Report(context.Background())
+	if row := sent[0]; row.SealedAt != nil || row.GetAttempted() != 2 || row.GetCompleteThrough() != 1 {
+		t.Fatalf("lost attempt sealed the epoch: %v", row)
+	}
+}
+
+func TestHeartbeatResendOfARolledEpochIsSupersededAndKeepsItsOriginalInstant(t *testing.T) {
+	var sent []*modelv1.ProducerCompletenessSignal
+	clock := &heartbeatClock{ms: int64(heartbeatEpoch)}
+	allocator, err := emission.NewSequenceAllocator(emission.SequenceOptions{Now: clock.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	heartbeat, err := otlp.NewCompletenessHeartbeat(otlp.HeartbeatConfig{
+		Source: allocator, Now: clock.now, Manual: true,
+		Send: func(_ context.Context, signal *modelv1.ProducerCompletenessSignal) error {
+			sent = append(sent, signal)
+			if len(sent) == 1 { // refuse the closing row so the epoch is re-sent after the roll
+				return errors.New("refused")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocator.NoteAttempt()
+	slot, _ := allocator.Allocate()
+	allocator.MarkExported(slot)
+	heartbeat.Report(context.Background()) // closes epoch 1 at the clock
+	closing := sent[0]
+	_, sealedAt := signalNanos(closing)
+	clock.mu.Lock()
+	clock.ms += 5_000
+	clock.mu.Unlock()
+	allocator.NoteAttempt() // C1: rolls
+	if _, err := allocator.Allocate(); err != nil {
+		t.Fatal(err)
+	}
+	sent = nil
+	heartbeat.Report(context.Background())
+	if len(sent) != 2 {
+		t.Fatalf("expected the previous re-send and the current row, got %d", len(sent))
+	}
+	resend, current := sent[0], sent[1]
+	resentReported, resentSealed := signalNanos(resend)
+	if !resend.GetSuperseded() || resentSealed != sealedAt || resentReported <= sealedAt ||
+		resend.GetAttempted() != closing.GetAttempted() || resend.GetLastEmitted() != closing.GetLastEmitted() ||
+		resend.GetCompleteThrough() != closing.GetCompleteThrough() {
+		t.Fatalf("re-send = %v, closing = %v", resend, closing)
+	}
+	if current.Superseded != nil || current.GetPredecessorEpoch() != resend.GetSequenceEpoch() || current.GetSequenceEpoch() <= resend.GetSequenceEpoch() {
+		t.Fatalf("current = %v", current)
+	}
+	// C7: the producer clock never steps backwards across rows and sealed_at precedes every later report.
+	currentReported, _ := signalNanos(current)
+	if currentReported < resentReported || sealedAt > currentReported {
+		t.Fatalf("clock regressed: sealed %d, resend %d, current %d", sealedAt, resentReported, currentReported)
+	}
+}
+
+func TestHeartbeatSealedAtSurvivesAClockStepBack(t *testing.T) {
+	var sent []*modelv1.ProducerCompletenessSignal
+	clock := &heartbeatClock{ms: int64(heartbeatEpoch)}
+	allocator, _ := emission.NewSequenceAllocator(emission.SequenceOptions{Now: clock.now})
+	heartbeat, _ := otlp.NewCompletenessHeartbeat(otlp.HeartbeatConfig{Source: allocator, Now: clock.now, Manual: true, Send: collectingSend(&sent)})
+	heartbeat.Report(context.Background())
+	clock.mu.Lock()
+	clock.ms -= 60_000
+	clock.mu.Unlock()
+	heartbeat.Report(context.Background())
+	first, second := sent[0], sent[1]
+	r1, s1 := signalNanos(first)
+	r2, s2 := signalNanos(second)
+	if s1 != r1 || s2 != s1 || r2 < r1 {
+		t.Fatalf("sealed_at %d/%d reported %d/%d", s1, s2, r1, r2)
+	}
+}
+
+func TestBuildCompletenessSignalLeavesChainFieldsAbsentForALegacyCaller(t *testing.T) {
+	signal := otlp.BuildCompletenessSignal(otlp.CompletenessFields{SequenceEpoch: 1})
+	if signal.Attempted != nil || signal.PredecessorEpoch != nil || signal.SealedAt != nil || signal.Superseded != nil {
+		t.Fatalf("absent fields were set: %v", signal)
 	}
 }

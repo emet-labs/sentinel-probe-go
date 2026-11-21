@@ -213,3 +213,26 @@ func attributeInt(attributes []attribute.KeyValue, key string) int64 {
 	}
 	return -1
 }
+
+// C1: the stamper's OnStart is the hook entry, so it counts the attempt first
+// whether or not a slot follows (a host-reserved span, an exhausted epoch).
+func TestBridgeCountsEveryHookEntryBeforeAllocation(t *testing.T) {
+	silenceOTel(t)
+	endpoint, _ := fakeSentinel(t)
+	allocator := newAllocator(t, &manualClock{ms: int64(epochE)}, nil, nil)
+	tracer := sequencedTracer(t, endpoint, allocator)
+	emitCharge(tracer, "charge-1")
+	emitCharge(tracer, "charge-2",
+		attribute.Int64(emission.AttributeSequenceEpoch, int64(epochE)),
+		attribute.Int64(emission.AttributeSequenceNumber, 99)) // host-reserved: no Allocate
+	declared := allocator.Declaration()
+	if declared.LastEmitted != 1 || declared.Attempted != 2 {
+		t.Fatalf("last_emitted %d attempted %d; a hook entry without a slot must leave attempted > last_emitted", declared.LastEmitted, declared.Attempted)
+	}
+	exhausted := newAllocator(t, &manualClock{ms: int64(epochE)}, ptr(emission.SequenceMax), nil)
+	exhausted.Declare(1)
+	emitCharge(sequencedTracer(t, endpoint, exhausted), "charge-3")
+	if got := exhausted.Declaration(); got.Attempted != 1 || got.LastEmitted != 0 {
+		t.Fatalf("lost attempt = %+v", got.EpochDeclaration)
+	}
+}

@@ -73,11 +73,22 @@ const (
 // slot the Event Filter dropped is filtered and does not advance
 // complete_through until #542; its range is kept in the declaration.
 //
-// A declared close (complete_through == last_emitted) seals the epoch:
+// A declared close (complete_through == last_emitted and, since the C2 amendment of
+// 2026-11-15, attempted == last_emitted) seals the epoch:
 // Sentinel refuses an epoch that advances after its close. The next
 // allocation therefore opens max(epoch + 1, clock Unix ms). The roll is lazy,
 // so an idle source keeps its closed epoch until it emits again. One mutex
 // guards everything, so an allocation and a Declare cannot interleave.
+//
+// Epoch chain (ADR-0024 amendment, formal/wire-spec.md section 5). NoteAttempt
+// is the first call on every hook entry (C1): it counts the attempt before any
+// filtering or Allocate, and rolls a sealed epoch exactly as Allocate would, so
+// an attempt that never allocates is still counted in an epoch Sentinel can
+// read. Declare(at) records sealed_at in the same critical section as the
+// sealing declaration (C2), and a roll links the new epoch to the sealed one
+// and keeps the sealed epoch's closing declaration for re-send (C3). The
+// attempted counter is not persisted (C4). One allocator per source identity
+// (C5, C6); the caller supplies one monotone clock for every Declare (C7).
 type SequenceAllocator struct {
 	now func() time.Time
 
@@ -85,6 +96,9 @@ type SequenceAllocator struct {
 	epoch           uint64
 	last            uint64
 	completeThrough uint64
+	attempted       uint64
+	predecessor     *uint64
+	sealedAt        *int64
 	sealed          bool
 	states          map[uint64]slotState
 	filtered        map[uint64]uint64
@@ -120,12 +134,79 @@ func NewSequenceAllocator(options SequenceOptions) (*SequenceAllocator, error) {
 	if epoch > SequenceMax {
 		return nil, &SequenceError{Code: SequenceOverflow, Detail: fmt.Sprintf("epoch %d is above %d", epoch, SequenceMax)}
 	}
-	return &SequenceAllocator{
+	allocator := &SequenceAllocator{
 		now:      now,
 		epoch:    epoch,
 		states:   map[uint64]slotState{},
 		filtered: map[uint64]uint64{},
-	}, nil
+	}
+	// C4: a persisted PreviousEpoch was not sealed by this process; link to it.
+	// Nothing persisted means an unknown predecessor, never a guessed one.
+	if options.PreviousEpoch != nil {
+		previous := *options.PreviousEpoch
+		allocator.predecessor = &previous
+	}
+	return allocator, nil
+}
+
+// NoteAttempt counts one hook entry (C1). Call it first on every hook entry,
+// before any filtering, sampling, serialization or Allocate. If the epoch is
+// sealed it performs the roll Allocate would, so the attempt lands in an epoch
+// Sentinel can read; if that roll is impossible (epoch overflow) the attempt is
+// still counted, in the sealed epoch, which Sentinel then reads as unjudged.
+// Allocate never counts an attempt. It never panics and returns nothing.
+func (a *SequenceAllocator) NoteAttempt() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.sealed {
+		_ = a.roll()
+	}
+	if a.attempted < SequenceMax {
+		a.attempted++
+	}
+}
+
+// roll opens the epoch after the sealed one; a.mu is held and a.sealed is true.
+func (a *SequenceAllocator) roll() error {
+	next, err := successor(a.epoch)
+	if err != nil {
+		return err
+	}
+	sealedEpoch := a.epoch
+	a.previous = &otlp.EpochDeclaration{
+		Epoch: a.epoch, LastEmitted: a.last, CompleteThrough: a.completeThrough,
+		Attempted:        a.attemptedValue(),
+		PredecessorEpoch: cloneUint(a.predecessor),
+		SealedAt:         cloneInt(a.sealedAt),
+		Superseded:       true,
+	}
+	a.epoch = max(next, clockMillis(a.now))
+	a.predecessor = &sealedEpoch
+	a.sealedAt = nil
+	a.last, a.completeThrough, a.attempted, a.sealed = 0, 0, 0, false
+	a.states = map[uint64]slotState{}
+	a.filtered = map[uint64]uint64{}
+	return nil
+}
+
+// attemptedValue is attempted, never below last: a slot taken without a
+// NoteAttempt (a host-reserved slot) still counts as handed to the SDK.
+func (a *SequenceAllocator) attemptedValue() uint64 { return max(a.attempted, a.last) }
+
+func cloneUint(value *uint64) *uint64 {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
+
+func cloneInt(value *int64) *int64 {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
 }
 
 // Allocate returns the next slot, first opening a new epoch if the current
@@ -134,15 +215,9 @@ func (a *SequenceAllocator) Allocate() (Slot, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.sealed {
-		next, err := successor(a.epoch)
-		if err != nil {
+		if err := a.roll(); err != nil {
 			return Slot{}, err
 		}
-		a.previous = &otlp.EpochDeclaration{Epoch: a.epoch, LastEmitted: a.last, CompleteThrough: a.completeThrough}
-		a.epoch = max(next, clockMillis(a.now))
-		a.last, a.completeThrough, a.sealed = 0, 0, false
-		a.states = map[uint64]slotState{}
-		a.filtered = map[uint64]uint64{}
 	}
 	if a.last >= SequenceMax {
 		return Slot{}, &SequenceError{Code: SequenceOverflow, Detail: fmt.Sprintf("sequence numbers in epoch %d are exhausted", a.epoch)}
@@ -215,24 +290,38 @@ func (a *SequenceAllocator) Declaration() otlp.SequenceDeclaration {
 }
 
 // Declare is a snapshot for a completeness signal. It seals the epoch when
-// the snapshot is a close. Only a heartbeat should call it.
-func (a *SequenceAllocator) Declare() otlp.SequenceDeclaration {
+// the snapshot is a close, and then records sealed_at (C2) as reportedAtNanos,
+// the producer clock reading (Unix nanoseconds) the signal carries as
+// producer_reported_at, inside the same critical section. sealed_at is set
+// once and never moves. Only a heartbeat should call it.
+func (a *SequenceAllocator) Declare(reportedAtNanos int64) otlp.SequenceDeclaration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	declared := a.declaration()
-	if a.completeThrough == a.last {
+	// C2 (amended): seal only when attempted == last_emitted, so a heartbeat between
+	// NoteAttempt and Allocate of one hook entry leaves the epoch open.
+	if a.completeThrough == a.last && a.attemptedValue() == a.last {
+		if a.sealedAt == nil {
+			sealedAt := reportedAtNanos
+			a.sealedAt = &sealedAt
+		}
 		a.sealed = true
 	}
-	return declared
+	return a.declaration()
 }
 
 func (a *SequenceAllocator) declaration() otlp.SequenceDeclaration {
 	declared := otlp.SequenceDeclaration{
-		EpochDeclaration: otlp.EpochDeclaration{Epoch: a.epoch, LastEmitted: a.last, CompleteThrough: a.completeThrough},
-		Filtered:         filteredRanges(a.filtered),
+		EpochDeclaration: otlp.EpochDeclaration{
+			Epoch: a.epoch, LastEmitted: a.last, CompleteThrough: a.completeThrough,
+			Attempted:        a.attemptedValue(),
+			PredecessorEpoch: cloneUint(a.predecessor),
+			SealedAt:         cloneInt(a.sealedAt),
+		},
+		Filtered: filteredRanges(a.filtered),
 	}
 	if a.previous != nil {
 		previous := *a.previous
+		previous.PredecessorEpoch, previous.SealedAt = cloneUint(previous.PredecessorEpoch), cloneInt(previous.SealedAt)
 		declared.Previous = &previous
 	}
 	return declared
@@ -284,6 +373,8 @@ func (s sequenceStamper) OnStart(_ context.Context, span sdktrace.ReadWriteSpan)
 			otel.Handle(fmt.Errorf("emission: sequence stamper: panic: %v", r))
 		}
 	}()
+	// C1: the hook entry is counted first, before the host-reserved check and Allocate.
+	s.allocator.NoteAttempt()
 	if hasBothSequenceKeys(span.Attributes()) {
 		return
 	}
