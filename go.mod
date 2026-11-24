@@ -4,11 +4,10 @@ module github.com/emet-labs/sentinel/sdk/go
 // GOTOOLCHAIN=local so an audited compiler cannot be silently replaced by a dependency;
 // a `toolchain` line above the installed compiler is inert at best under that setting, and
 // for a consumer without it triggers exactly the silent download the pin exists to prevent.
-// devbox pins go@1.25.12, the minimum satisfying otel v1.45.0 and connect v1.20.0.
+// devbox pins go@1.25.12, the minimum satisfying otel v1.45.0.
 go 1.25.0
 
 require (
-	connectrpc.com/connect v1.20.0
 	github.com/google/uuid v1.6.0
 	go.opentelemetry.io/otel v1.45.0
 	go.opentelemetry.io/otel/sdk v1.45.0

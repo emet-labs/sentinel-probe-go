@@ -6,8 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"connectrpc.com/connect"
-
 	"github.com/emet-labs/sentinel/sdk/go/enforcement"
 	modelv1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/model/v1"
 	probev1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/probe/v1"
@@ -695,23 +693,8 @@ func TestGateClassifiesContextDeadlineFromDecide(t *testing.T) {
 		t.Fatalf("Kind = %v", outcome.Kind)
 	}
 	if outcome.Reason[:len("context-deadline-exceeded")] != "context-deadline-exceeded" {
-		t.Fatalf("Reason = %q, want the context deadline named distinctly from a Connect code",
+		t.Fatalf("Reason = %q, want the context deadline named distinctly from a transport error",
 			outcome.Reason)
-	}
-}
-
-func TestGateClassifiesConnectErrors(t *testing.T) {
-	t.Parallel()
-
-	mock := &mockDecider{err: connect.NewError(connect.CodeUnavailable, errors.New("endpoint down"))}
-	outcome := enforcement.Gate(t.Context(), makeEvent(testKind),
-		makeFilter(u64(testEpoch), askAndBlockSpec()), i64(10000), makeDeps(mock, 0, nil), testOptions)
-
-	if outcome.Kind != enforcement.OutcomeFailOpenPermit {
-		t.Fatalf("Kind = %v", outcome.Kind)
-	}
-	if outcome.Reason[:len("connect-unavailable")] != "connect-unavailable" {
-		t.Fatalf("Reason = %q, want the Connect code for auditability", outcome.Reason)
 	}
 }
 

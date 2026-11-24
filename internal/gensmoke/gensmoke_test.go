@@ -7,7 +7,6 @@ import (
 
 	modelv1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/model/v1"
 	probev1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/probe/v1"
-	"github.com/emet-labs/sentinel/sdk/go/gen/sentinel/probe/v1/probev1connect"
 )
 
 // TestGeneratedMessagesRoundTrip proves the generated messages construct and survive a
@@ -52,26 +51,22 @@ func TestGeneratedMessagesRoundTrip(t *testing.T) {
 	}
 }
 
-// TestConnectSurface pins the Connect client/handler identifiers the client and enforcement
-// packages import. protoc-gen-connect-go derives its package name from protoc-gen-go's
-// GoPackageName; with buf managed mode that resolves to probev1connect (not v1connect), and
-// the whole SDK's import convention depends on that.
-func TestConnectSurface(t *testing.T) {
+// TestDecisionServiceDescriptor pins the SentinelDecisionService.Decide descriptor. No Go code
+// dials the RPC (the live path is OTLP, ADR-0040), but the service stays in the proto contract
+// for its descriptor (ADR-0024), and protoc-gen-go must keep emitting it.
+func TestDecisionServiceDescriptor(t *testing.T) {
 	t.Parallel()
 
-	var client probev1connect.SentinelDecisionServiceClient
-	if client != nil {
-		t.Fatal("zero-value interface should be nil")
+	service := probev1.File_sentinel_probe_v1_decision_proto.Services().ByName("SentinelDecisionService")
+	if service == nil {
+		t.Fatal("SentinelDecisionService missing from the decision.proto descriptor")
 	}
-	var handler probev1connect.SentinelDecisionServiceHandler = probev1connect.UnimplementedSentinelDecisionServiceHandler{}
-	if handler == nil {
-		t.Fatal("UnimplementedSentinelDecisionServiceHandler must satisfy the handler interface")
+	decide := service.Methods().ByName("Decide")
+	if decide == nil {
+		t.Fatal("SentinelDecisionService.Decide missing from the descriptor")
 	}
-	if probev1connect.SentinelDecisionServiceName != "sentinel.probe.v1.SentinelDecisionService" {
-		t.Fatalf("unexpected service name %q", probev1connect.SentinelDecisionServiceName)
-	}
-	if probev1connect.SentinelDecisionServiceDecideProcedure != "/sentinel.probe.v1.SentinelDecisionService/Decide" {
-		t.Fatalf("unexpected procedure %q", probev1connect.SentinelDecisionServiceDecideProcedure)
+	if got := decide.FullName(); got != "sentinel.probe.v1.SentinelDecisionService.Decide" {
+		t.Fatalf("unexpected method full name %q", got)
 	}
 }
 

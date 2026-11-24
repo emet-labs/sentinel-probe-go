@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"connectrpc.com/connect"
-
 	modelv1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/model/v1"
 	probev1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/probe/v1"
 	"github.com/emet-labs/sentinel/sdk/go/internal/specmatch"
@@ -216,8 +214,8 @@ func Gate(
 	}
 
 	// 6. Ask. A context that is already dead is classified as a transport error and routed
-	//    into the fail mode WITHOUT asking (divergence D17): a real Connect client over
-	//    net/http would fail the same way, and checking here makes the outcome independent of
+	//    into the fail mode WITHOUT asking (divergence D17): any ctx-honouring Decide
+	//    would fail the same way, and checking here makes the outcome independent of
 	//    whether a given Decide implementation happens to honour ctx. Never a permit, never a
 	//    panic. The TypeScript reference has no context to check.
 	if err := ctx.Err(); err != nil {
@@ -309,18 +307,14 @@ func isEnforceable(spec *modelv1.SpecificationFilter) bool {
 }
 
 // describeError renders a transport failure for the audit record, distinguishing a context
-// error from a Connect status so an operator can tell "the host gave up" from "the endpoint
-// said no". Every error class still routes into the fail mode.
+// error from any other failure so an operator can tell "the host gave up" from "the decision
+// never arrived". Every error class still routes into the fail mode.
 func describeError(err error) string {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "context-deadline-exceeded: " + err.Error()
 	case errors.Is(err, context.Canceled):
 		return "context-canceled: " + err.Error()
-	}
-	var connectErr *connect.Error
-	if errors.As(err, &connectErr) {
-		return "connect-" + connect.CodeOf(err).String() + ": " + err.Error()
 	}
 	return "transport-error: " + err.Error()
 }

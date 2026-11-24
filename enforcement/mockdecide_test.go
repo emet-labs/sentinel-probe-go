@@ -11,8 +11,8 @@ import (
 // tests/enforcement/mock-decide-server.ts: a canned response, a scripted sequence whose last
 // element repeats, or a forced error, while recording every request and the call count.
 //
-// Deliberately not an HTTP server: the gate calls the dependency function directly, and
-// connect_loopback_test.go covers the real wire separately.
+// Deliberately not an HTTP server: the gate calls the dependency function directly. The
+// live dependency reads a DecideResponse from the OTLP log receiver (otlp package tests).
 type mockDecider struct {
 	response *probev1.DecideResponse
 	sequence []*probev1.DecideResponse

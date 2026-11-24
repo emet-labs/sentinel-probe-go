@@ -1,7 +1,6 @@
 package client
 
 import (
-	"net/http"
 	"testing"
 
 	modelv1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/model/v1"
@@ -163,8 +162,7 @@ func TestProbeClientExposesSourceHandle(t *testing.T) {
 }
 
 // TestProbeClientDecideFunc reads a DecideResponse the caller already holds.
-// It does not dial. The Connect adapter remains compiled and is covered by the
-// loopback test; it is not this path.
+// It does not dial.
 func TestProbeClientDecideFunc(t *testing.T) {
 	t.Parallel()
 
@@ -194,18 +192,4 @@ func (s stubDecisions) Response(requestID string) (*probev1.DecideResponse, erro
 		return nil, errNoDecisionReceiver
 	}
 	return s.response, nil
-}
-
-func TestNewSentinelClientDefaultsHTTPClient(t *testing.T) {
-	t.Parallel()
-
-	// Two constructions, one defaulting and one explicit, must both yield a usable client.
-	// HTTP/2 is deliberately not forced; http.DefaultClient speaks HTTP/1.1 and Connect
-	// works over both.
-	if NewSentinelClient(TransportOptions{BaseURL: testBaseURL}) == nil {
-		t.Fatal("a nil HTTPClient must default rather than produce a nil client")
-	}
-	if NewSentinelClient(TransportOptions{BaseURL: testBaseURL, HTTPClient: &http.Client{}}) == nil {
-		t.Fatal("an explicit HTTPClient must be honoured")
-	}
 }

@@ -6,11 +6,8 @@ import (
 	"math"
 	"time"
 
-	"connectrpc.com/connect"
-
 	modelv1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/model/v1"
 	probev1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/probe/v1"
-	"github.com/emet-labs/sentinel/sdk/go/gen/sentinel/probe/v1/probev1connect"
 )
 
 // Decisions supplies a DecideResponse decoded from an OTLP log. The live path
@@ -55,7 +52,7 @@ type ProbeClient struct {
 }
 
 // New builds a ProbeClient. Decisions arrive later, through SetDecisions, from
-// the OTLP log receiver. There is no Connect client on this path.
+// the OTLP log receiver. Nothing on this path dials the Decide RPC.
 func New(config Config) *ProbeClient {
 	return &ProbeClient{
 		config: config,
@@ -160,19 +157,3 @@ func waitBudget(request *probev1.DecideRequest) time.Duration {
 
 // errNoDecisionReceiver is returned when the gate asks before SetDecisions.
 var errNoDecisionReceiver = errors.New("otlp: DecideResponse receiver is not configured")
-
-// DecideFunc adapts a Connect client to the gate's Decide dependency. It is not
-// the live path: #398 carries DecideResponse on an OTLP log, and the Decide RPC
-// is not served. The loopback test is the only caller. Errors are returned
-// unwrapped so the gate can classify *connect.Error and context errors.
-func DecideFunc(
-	decider probev1connect.SentinelDecisionServiceClient,
-) func(context.Context, *probev1.DecideRequest) (*probev1.DecideResponse, error) {
-	return func(ctx context.Context, request *probev1.DecideRequest) (*probev1.DecideResponse, error) {
-		response, err := decider.Decide(ctx, connect.NewRequest(request))
-		if err != nil {
-			return nil, err
-		}
-		return response.Msg, nil
-	}
-}

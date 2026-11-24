@@ -39,7 +39,7 @@ Mirrors `sdk/typescript/src/` one-for-one where Go idioms allow.
 
 | Go package | TypeScript source |
 | --- | --- |
-| `client/` | `src/client/` (`filter-store.ts`, `probe-client.ts`, `transport.ts`) |
+| `client/` | `src/client/` (`filter-store.ts`, `probe-client.ts`) |
 | `filter/` | `src/filter/apply-filter.ts` |
 | `internal/specmatch/` | the non-exported half of `apply-filter.ts` (`specSelects`) |
 | `emission/` | `src/emission/` (`span-to-event.ts`, `otel-bridge.ts`) |
@@ -58,7 +58,6 @@ Import aliases used throughout:
 ```go
 modelv1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/model/v1"
 probev1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/probe/v1"
-"github.com/emet-labs/sentinel/sdk/go/gen/sentinel/probe/v1/probev1connect"
 ```
 
 `filter.proto` is in proto package `sentinel.model.v1`, so `EventFilter`,
@@ -212,11 +211,10 @@ place where Go forces a difference, or where this port is knowingly ahead of the
 | D6 | `FilterStore` uses `atomic.Pointer` | Go is genuinely concurrent, so the TS "reference-swap semantics" comment becomes an enforced invariant, verified under `go test -race`. |
 | D8 | `math/big.Int` for Int128 | Go has no native `int128`; `big.Int` is the `bigint` analog. |
 | D9 | `pgregory.net/rapid` instead of `fast-check` | `testing/quick` is frozen and cannot reflectively construct protobuf messages (unexported `protoimpl` fields). Shrinking and seed reproduction are the wins. Test-only dependency. |
-| D10 | Adds a Connect loopback test over `httptest` | Cheap in Go stdlib; strictly more coverage than the reference, which declined it. |
 | D14 | Integer/double attribute dispatch is type-directed, not value-directed | TS branches on `Number.isInteger(value)`, so JS `3` and `3.0` both become `integer_value`. Go dispatches on `attribute.INT64` vs `attribute.FLOAT64`, so `float64(3)` stays a `double_value`. Go's behaviour is the correct one. |
 | D15 | `GateOutcome.Reason` is populated on every outcome | TS carries `reason` only on the two fail-mode arms of a discriminated union; Go has no sum types, so one struct is forced. |
 | D16 | `emission.SpanConversion`, not `SpanContext` | `trace.SpanContext` appears in the same file (`ReadOnlySpan.Parent()`, `Link.SpanContext`); mirroring the TS name would collide. |
-| D17 | `Gate` short-circuits an already-dead `context.Context` into the aggregate fail mode without asking | The TS gate has no context to check. Go convention makes `ctx` the first parameter, and a real Connect client over `net/http` would fail identically; checking makes the outcome independent of whether a given `Decide` honours `ctx`. Never a permit, never a panic. `ctx` is still **not** a budget source — the proto budget is monotonic-relative and conflating the two is a clock-domain error. |
+| D17 | `Gate` short-circuits an already-dead `context.Context` into the aggregate fail mode without asking | The TS gate has no context to check. Go convention makes `ctx` the first parameter, and any `ctx`-honouring `Decide` would fail identically; checking makes the outcome independent of whether a given `Decide` honours `ctx`. Never a permit, never a panic. `ctx` is still **not** a budget source — the proto budget is monotonic-relative and conflating the two is a clock-domain error. |
 
 Ahead of the reference — **additions, not ports**, called out so they are not read as drift:
 
@@ -230,13 +228,14 @@ D7 (`bytes_value`/`map_value` unreachable through the OTel Go API) is **deleted*
 reworded: it was an artefact of pinning otel at v1.31.0. At the pinned v1.45.0 the
 `attribute.Type` set is `EMPTY, BOOL, INT64, FLOAT64, STRING, BOOLSLICE, INT64SLICE,
 FLOAT64SLICE, STRINGSLICE, BYTESLICE, SLICE, MAP`, so all seven `AttributeValue` oneof arms
-are reachable natively and no `ExtraAttributes` escape hatch is needed.
+are reachable natively and no `ExtraAttributes` escape hatch is needed. D10 (a Connect
+loopback test over `httptest`) is deleted the same way: the Connect transport it exercised was
+retired in #462, because Sentinel serves no Decide RPC.
 
 ## Toolchain
 
 Pinned `go@1.25.12` in `devbox.json` — the exact minimum satisfying the `go 1.25.0` directives
-of `go.opentelemetry.io/otel` v1.45.0 (where `attribute.MAP` landed) and
-`connectrpc.com/connect` v1.20.0. `go.mod` declares `go 1.25.0` with **no `toolchain`
+of `go.opentelemetry.io/otel` v1.45.0 (where `attribute.MAP` landed). `go.mod` declares `go 1.25.0` with **no `toolchain`
 directive**: under `GOTOOLCHAIN=local` (set per-recipe in the `Justfile`) a `toolchain` line
 above the installed compiler is at best inert, and for a consumer without `GOTOOLCHAIN=local`
 it triggers exactly the silent toolchain download that pinning exists to prevent.

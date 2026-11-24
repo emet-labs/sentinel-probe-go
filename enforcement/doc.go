@@ -28,7 +28,7 @@
 // as a transport error and routed into the aggregate fail mode without asking
 // (divergence D17). A Decide implementation that returns context.DeadlineExceeded
 // or context.Canceled is classified the same way, with Reason distinguishing a
-// context error from a connect.CodeOf(err). Never a permit, never a panic. The
+// context error from any other transport error. Never a permit, never a panic. The
 // live Decide reads an OTLP DecideResponse. It does not dial the RPC.
 //
 // # Projection is the caller's job

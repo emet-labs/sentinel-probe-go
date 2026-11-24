@@ -3,7 +3,7 @@
 //
 // The live path does not dial Decide. Verdicts, Event Filters, and
 // DecideResponses arrive as OTLP logs. SetDecisions installs the receiver the
-// gate reads. NewSentinelClient remains compiled and is not that path.
+// gate reads.
 //
 // # Filter delivery
 //

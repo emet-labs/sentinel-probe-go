@@ -1,0 +1,18 @@
+# Changelog
+
+## Unreleased
+
+### Breaking
+
+- The Connect transport is removed (#462). Sentinel serves no `SentinelDecisionService.Decide`
+  RPC; the enforcement gate reads each DecideResponse from the OTLP log receiver (ADR-0040).
+  - `client.NewSentinelClient`, `client.TransportOptions` and the package-level
+    `client.DecideFunc(probev1connect.SentinelDecisionServiceClient)` are removed. The method
+    `(*ProbeClient).DecideFunc()` is unchanged: it reads the receiver installed with
+    `SetDecisions`, and without one it returns an error so the gate applies its fail mode.
+  - The generated `probev1connect` package is no longer emitted: `buf.gen.go.yaml` drops the
+    `buf.build/connectrpc/go` plugin, and `tools/generate-go-sdk.sh` now wipes `sdk/go/gen`
+    before generating so a stale copy cannot linger.
+  - `enforcement` no longer renders a `connect-<code>: …` audit reason; such an error is a
+    `transport-error: …` like any other.
+  - The `connectrpc.com/connect` dependency is removed from `go.mod`.
