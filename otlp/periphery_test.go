@@ -93,6 +93,10 @@ func startPeriphery(t *testing.T) peripheryStack {
 	t.Helper()
 	bin := os.Getenv("SENTINEL_PERIPHERY_BIN")
 	if bin == "" {
+		// `just test` sets SENTINEL_REQUIRE_PERIPHERY_BIN=1 so a skipped round trip fails the gate (#478).
+		if os.Getenv("SENTINEL_REQUIRE_PERIPHERY_BIN") == "1" {
+			t.Fatal("SENTINEL_PERIPHERY_BIN is unset but SENTINEL_REQUIRE_PERIPHERY_BIN=1 requires the round trip")
+		}
 		t.Skip("SENTINEL_PERIPHERY_BIN is unset; harness-probe-sdk-go builds sentinel-periphery and sets it")
 	}
 	receiver := listen(t)
