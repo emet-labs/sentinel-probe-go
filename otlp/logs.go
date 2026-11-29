@@ -76,7 +76,7 @@ type CompletenessExport struct {
 type CompletenessExporter struct {
 	url           string
 	sourceHandle  string
-	authorization string
+	authorization secret
 	client        *http.Client
 }
 

@@ -17,7 +17,7 @@ import (
 type TraceExporter struct {
 	url           string
 	sourceHandle  string
-	authorization string
+	authorization secret
 	client        *http.Client
 	options       ExportOptions
 
@@ -154,7 +154,7 @@ func endpointURL(endpoint, suffix string) (string, error) {
 	return parsed.String(), nil
 }
 
-func postProtobuf(ctx context.Context, client *http.Client, target, sourceHandle, authorization string, body []byte) error {
+func postProtobuf(ctx context.Context, client *http.Client, target, sourceHandle string, authorization secret, body []byte) error {
 	if client == nil {
 		client = &http.Client{Timeout: exportTimeout}
 	}
@@ -164,8 +164,8 @@ func postProtobuf(ctx context.Context, client *http.Client, target, sourceHandle
 	}
 	request.Header.Set("Content-Type", protobufMediaType)
 	request.Header.Set(SourceHandleHeader, sourceHandle)
-	if authorization != "" {
-		request.Header.Set("Authorization", authorization)
+	if header := authorization.reveal(); header != "" {
+		request.Header.Set("Authorization", header)
 	}
 	response, err := client.Do(request)
 	if err != nil {
@@ -182,7 +182,7 @@ func postProtobuf(ctx context.Context, client *http.Client, target, sourceHandle
 // postProtobufBody is postProtobuf that returns the 2xx response body, read
 // in full (up to 1 MiB). A body that cannot be read is an error. The result is
 // never nil on success.
-func postProtobufBody(ctx context.Context, client *http.Client, target, sourceHandle, authorization string, body []byte) ([]byte, error) {
+func postProtobufBody(ctx context.Context, client *http.Client, target, sourceHandle string, authorization secret, body []byte) ([]byte, error) {
 	if client == nil {
 		client = &http.Client{Timeout: exportTimeout}
 	}
@@ -192,8 +192,8 @@ func postProtobufBody(ctx context.Context, client *http.Client, target, sourceHa
 	}
 	request.Header.Set("Content-Type", protobufMediaType)
 	request.Header.Set(SourceHandleHeader, sourceHandle)
-	if authorization != "" {
-		request.Header.Set("Authorization", authorization)
+	if header := authorization.reveal(); header != "" {
+		request.Header.Set("Authorization", header)
 	}
 	response, err := client.Do(request)
 	if err != nil {

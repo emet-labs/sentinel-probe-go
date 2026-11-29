@@ -193,6 +193,9 @@ func NewCompletenessHeartbeat(config HeartbeatConfig) (*CompletenessHeartbeat, e
 			return nil, err
 		}
 		config.Send = exporter.Export
+		// The exporter holds the token as a secret; the heartbeat keeps
+		// no copy of the string (#717).
+		config.BearerToken = ""
 	}
 	interval := config.Interval
 	if interval == 0 {
