@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 
 	modelv1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/model/v1"
@@ -41,17 +42,73 @@ func EncodeCompleteness(signal *modelv1.ProducerCompletenessSignal, sourceHandle
 	return encodeLog(PayloadCompleteness, sourceHandle, "", body)
 }
 
-// ExportCompleteness posts one completeness log to endpoint/v1/logs.
+// ExportCompleteness posts one completeness log to endpoint/v1/logs without
+// a bearer token. A Sentinel that requires API authentication needs a
+// CompletenessExporter built with CompletenessExport.BearerToken.
 func ExportCompleteness(ctx context.Context, endpoint, sourceHandle string, signal *modelv1.ProducerCompletenessSignal) error {
-	body, err := EncodeCompleteness(signal, sourceHandle)
+	exporter, err := NewCompletenessExporter(CompletenessExport{Endpoint: endpoint, SourceHandle: sourceHandle})
 	if err != nil {
 		return err
 	}
-	url, err := endpointURL(endpoint, "/v1/logs")
+	return exporter.Export(ctx, signal)
+}
+
+// CompletenessExport configures a CompletenessExporter. Analog of the
+// TypeScript SDK's CompletenessExporterOptions.
+type CompletenessExport struct {
+	// Endpoint is the Sentinel base URL; the exporter posts to /v1/logs.
+	Endpoint string
+	// SourceHandle is sent as x-sentinel-source-handle and stamped as
+	// sentinel.source_handle on every record.
+	SourceHandle string
+	// BearerToken is the client credential this Probe presents as
+	// Authorization: Bearer when Sentinel requires API authentication
+	// (SENTINEL_API_TOKENS_FILE, #457). Leave it empty for a loopback Sentinel
+	// without a token file. A blank or non-b64token value is refused at
+	// construction.
+	BearerToken string
+	// HTTPClient posts to Sentinel. Default: a client with a 5 s timeout.
+	HTTPClient *http.Client
+}
+
+// CompletenessExporter posts producer completeness signals to one Sentinel
+// as one source.
+type CompletenessExporter struct {
+	url           string
+	sourceHandle  string
+	authorization string
+	client        *http.Client
+}
+
+// NewCompletenessExporter validates config and builds an exporter. A blank
+// handle, a non-HTTP endpoint or an invalid BearerToken is refused.
+func NewCompletenessExporter(config CompletenessExport) (*CompletenessExporter, error) {
+	if strings.TrimSpace(config.SourceHandle) == "" {
+		return nil, refuse("missing-source-handle", "")
+	}
+	authorization, err := bearerHeader(config.BearerToken)
+	if err != nil {
+		return nil, err
+	}
+	target, err := endpointURL(config.Endpoint, "/v1/logs")
+	if err != nil {
+		return nil, err
+	}
+	return &CompletenessExporter{
+		url:           target,
+		sourceHandle:  config.SourceHandle,
+		authorization: authorization,
+		client:        config.HTTPClient,
+	}, nil
+}
+
+// Export posts one completeness log. A nil error means Sentinel answered 2xx.
+func (e *CompletenessExporter) Export(ctx context.Context, signal *modelv1.ProducerCompletenessSignal) error {
+	body, err := EncodeCompleteness(signal, e.sourceHandle)
 	if err != nil {
 		return err
 	}
-	return postProtobuf(ctx, nil, url, sourceHandle, body)
+	return postProtobuf(ctx, e.client, e.url, e.sourceHandle, e.authorization, body)
 }
 
 // DecodeInboundLogs decodes an uncompressed ExportLogsServiceRequest into

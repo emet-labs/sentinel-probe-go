@@ -35,6 +35,12 @@ type Options struct {
 	Endpoint string
 	// SourceHandle is sent as x-sentinel-source-handle. Required when Endpoint is set.
 	SourceHandle string
+	// BearerToken is the client credential this Probe presents as
+	// Authorization: Bearer when Sentinel requires API authentication
+	// (SENTINEL_API_TOKENS_FILE, #457). Leave it empty for a loopback Sentinel
+	// without a token file. A blank or non-b64token value panics at
+	// construction, like a blank SourceHandle. Requires Endpoint.
+	BearerToken string
 	// Sequence is the source's allocator (#461). With it, each span gets
 	// sentinel.sequence.epoch and sentinel.sequence.number when it starts,
 	// unless it already carries both, and the exporter marks the slot from
@@ -114,6 +120,9 @@ func NewProbeTracer(options Options) *ProbeTracer {
 		providerOptions = append(providerOptions, sdktrace.WithResource(merged))
 	}
 
+	if options.BearerToken != "" && options.Endpoint == "" {
+		panic("emission: BearerToken requires Endpoint: no exporter would present it")
+	}
 	if options.Sequence != nil && options.Endpoint == "" {
 		panic("emission: Sequence requires Endpoint: nothing would mark its slots")
 	}
@@ -125,6 +134,7 @@ func NewProbeTracer(options Options) *ProbeTracer {
 		exporter, err := otlp.NewTraceExporter(otlp.TraceConfig{
 			Endpoint:     options.Endpoint,
 			SourceHandle: options.SourceHandle,
+			BearerToken:  options.BearerToken,
 			Export:       options.Export,
 			HTTPClient:   options.HTTPClient,
 		})

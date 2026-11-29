@@ -15,10 +15,11 @@ import (
 
 // TraceExporter posts ended spans to a Sentinel OTLP/HTTP trace endpoint.
 type TraceExporter struct {
-	url          string
-	sourceHandle string
-	client       *http.Client
-	options      ExportOptions
+	url           string
+	sourceHandle  string
+	authorization string
+	client        *http.Client
+	options       ExportOptions
 
 	mu     sync.Mutex
 	closed bool
@@ -30,16 +31,26 @@ type TraceExporter struct {
 type TraceConfig struct {
 	Endpoint     string
 	SourceHandle string
-	HTTPClient   *http.Client
+	// BearerToken is the client credential this Probe presents as
+	// Authorization: Bearer when Sentinel requires API authentication
+	// (SENTINEL_API_TOKENS_FILE, #457). Leave it empty for a loopback Sentinel
+	// without a token file. A blank or non-b64token value is refused at
+	// construction.
+	BearerToken string
+	HTTPClient  *http.Client
 	// Export relaxes the span contract where a strict refusal would block a mixed deployment; see ExportOptions.
 	Export ExportOptions
 }
 
-// NewTraceExporter builds an exporter. A blank handle or a non-HTTP endpoint
-// is refused. The exporter does not dial Decide.
+// NewTraceExporter builds an exporter. A blank handle, a non-HTTP endpoint or
+// an invalid BearerToken is refused. The exporter does not dial Decide.
 func NewTraceExporter(config TraceConfig) (*TraceExporter, error) {
 	if strings.TrimSpace(config.SourceHandle) == "" {
 		return nil, refuse("missing-source-handle", "")
+	}
+	authorization, err := bearerHeader(config.BearerToken)
+	if err != nil {
+		return nil, err
 	}
 	target, err := endpointURL(config.Endpoint, "/v1/traces")
 	if err != nil {
@@ -49,7 +60,13 @@ func NewTraceExporter(config TraceConfig) (*TraceExporter, error) {
 	if client == nil {
 		client = &http.Client{Timeout: exportTimeout}
 	}
-	return &TraceExporter{url: target, sourceHandle: config.SourceHandle, client: client, options: config.Export}, nil
+	return &TraceExporter{
+		url:           target,
+		sourceHandle:  config.SourceHandle,
+		authorization: authorization,
+		client:        client,
+		options:       config.Export,
+	}, nil
 }
 
 // ExportSpans validates the batch and posts it. One refused span posts nothing.
@@ -109,9 +126,9 @@ func (e *TraceExporter) export(ctx context.Context, spans []sdktrace.ReadOnlySpa
 		return nil, err
 	}
 	if !read {
-		return nil, postProtobuf(ctx, e.client, e.url, e.sourceHandle, body)
+		return nil, postProtobuf(ctx, e.client, e.url, e.sourceHandle, e.authorization, body)
 	}
-	return postProtobufBody(ctx, e.client, e.url, e.sourceHandle, body)
+	return postProtobufBody(ctx, e.client, e.url, e.sourceHandle, e.authorization, body)
 }
 
 // Shutdown stops later exports. It does not read a clock beyond the context.
@@ -137,7 +154,7 @@ func endpointURL(endpoint, suffix string) (string, error) {
 	return parsed.String(), nil
 }
 
-func postProtobuf(ctx context.Context, client *http.Client, target, sourceHandle string, body []byte) error {
+func postProtobuf(ctx context.Context, client *http.Client, target, sourceHandle, authorization string, body []byte) error {
 	if client == nil {
 		client = &http.Client{Timeout: exportTimeout}
 	}
@@ -147,6 +164,9 @@ func postProtobuf(ctx context.Context, client *http.Client, target, sourceHandle
 	}
 	request.Header.Set("Content-Type", protobufMediaType)
 	request.Header.Set(SourceHandleHeader, sourceHandle)
+	if authorization != "" {
+		request.Header.Set("Authorization", authorization)
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return &TransportError{Err: err}
@@ -162,7 +182,7 @@ func postProtobuf(ctx context.Context, client *http.Client, target, sourceHandle
 // postProtobufBody is postProtobuf that returns the 2xx response body, read
 // in full (up to 1 MiB). A body that cannot be read is an error. The result is
 // never nil on success.
-func postProtobufBody(ctx context.Context, client *http.Client, target, sourceHandle string, body []byte) ([]byte, error) {
+func postProtobufBody(ctx context.Context, client *http.Client, target, sourceHandle, authorization string, body []byte) ([]byte, error) {
 	if client == nil {
 		client = &http.Client{Timeout: exportTimeout}
 	}
@@ -172,6 +192,9 @@ func postProtobufBody(ctx context.Context, client *http.Client, target, sourceHa
 	}
 	request.Header.Set("Content-Type", protobufMediaType)
 	request.Header.Set(SourceHandleHeader, sourceHandle)
+	if authorization != "" {
+		request.Header.Set("Authorization", authorization)
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, &TransportError{Err: err}

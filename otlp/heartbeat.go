@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -104,10 +103,18 @@ type HeartbeatConfig struct {
 	// is held, which sends 0. (*client.FilterStore).Epoch fits.
 	FilterEpoch func() *uint64
 	// Send delivers one signal; a nil error means Sentinel accepted it. When
-	// nil, ExportCompleteness posts to Endpoint/v1/logs as SourceHandle.
+	// nil, a CompletenessExporter posts to Endpoint/v1/logs as SourceHandle,
+	// presenting BearerToken when set.
 	Send         func(context.Context, *modelv1.ProducerCompletenessSignal) error
 	Endpoint     string
 	SourceHandle string
+	// BearerToken is the client credential this Probe presents as
+	// Authorization: Bearer when Sentinel requires API authentication
+	// (SENTINEL_API_TOKENS_FILE, #457). Leave it empty for a loopback Sentinel
+	// without a token file. A blank or non-b64token value is refused at
+	// construction, and so is a token beside a custom Send, which would
+	// never present it.
+	BearerToken string
 	// Now defaults to time.Now.
 	Now func() time.Time
 	// Interval between reports, 1 s to 59.999 s. Zero means
@@ -173,17 +180,19 @@ func NewCompletenessHeartbeat(config HeartbeatConfig) (*CompletenessHeartbeat, e
 	if config.Source == nil {
 		return nil, refuse("missing-declaration-source", "")
 	}
+	if config.Send != nil && config.BearerToken != "" {
+		return nil, refuse("bearer-token-unused", "a custom Send never presents BearerToken")
+	}
 	if config.Send == nil {
-		if strings.TrimSpace(config.SourceHandle) == "" {
-			return nil, refuse("missing-source-handle", "")
-		}
-		if _, err := endpointURL(config.Endpoint, "/v1/logs"); err != nil {
+		exporter, err := NewCompletenessExporter(CompletenessExport{
+			Endpoint:     config.Endpoint,
+			SourceHandle: config.SourceHandle,
+			BearerToken:  config.BearerToken,
+		})
+		if err != nil {
 			return nil, err
 		}
-		endpoint, handle := config.Endpoint, config.SourceHandle
-		config.Send = func(ctx context.Context, signal *modelv1.ProducerCompletenessSignal) error {
-			return ExportCompleteness(ctx, endpoint, handle, signal)
-		}
+		config.Send = exporter.Export
 	}
 	interval := config.Interval
 	if interval == 0 {
