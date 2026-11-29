@@ -262,16 +262,8 @@ func protoCloneTime(when *modelv1.OccurrenceTime) *modelv1.OccurrenceTime {
 
 func bootstrap(t *testing.T, base string) {
 	t.Helper()
-	body, err := json.Marshal(map[string]any{
-		"observed_at": map[string]any{
-			"sentinel_clock_id": "sentinel",
-			"nanoseconds":       int64(1_700_000_000_000_000_000),
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	response, err := http.Post(base+"/v1/filters/bootstrap-cat1", "application/json", bytes.NewReader(body))
+	// Sentinel assigns the publication instant (#457), so the body is empty.
+	response, err := http.Post(base+"/v1/filters/bootstrap-cat1", "application/json", bytes.NewReader([]byte("{}")))
 	if err != nil {
 		t.Fatal(err)
 	}
