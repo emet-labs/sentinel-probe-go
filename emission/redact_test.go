@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/emet-labs/sentinel/sdk/go/emission"
-	"github.com/emet-labs/sentinel/sdk/go/otlp"
+	"github.com/emet-labs/sentinel-probe-go/emission"
+	"github.com/emet-labs/sentinel-probe-go/otlp"
 )
 
 func TestOptionsAndProbeTracerPrintNoBearerToken(t *testing.T) {
