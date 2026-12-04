@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- `Receiver.Await` treats a remaining Transport Budget under 1 ms as elapsed: it arms no
+  `DecisionTimer` and returns missing-decision at once, as every Probe SDK does (#536).
+
 ## 0.2.0 - 2026-12-03
 
 Pre-MVP milestone 1.

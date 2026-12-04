@@ -81,8 +81,11 @@ func TestAwaitReturnsAStoredAnswerWithoutArming(t *testing.T) {
 func TestAwaitWithoutBudgetDoesNotWait(t *testing.T) {
 	timer := &scriptedTimer{}
 	receiver := listenScripted(t, timer)
-	_, err := receiver.Await(t.Context(), "req-none", 0)
-	assertRefusal(t, err, "missing-decision")
+	// A remaining budget under 1 ms counts as elapsed (#536), like no budget at all.
+	for _, budget := range []time.Duration{0, -time.Millisecond, 999_999 * time.Nanosecond} {
+		_, err := receiver.Await(t.Context(), "req-none", budget)
+		assertRefusal(t, err, "missing-decision")
+	}
 	if len(timer.armed) != 0 {
 		t.Fatalf("armed = %v, want none", timer.armed)
 	}

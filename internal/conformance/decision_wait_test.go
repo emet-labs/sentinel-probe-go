@@ -18,10 +18,12 @@ import (
 	"github.com/emet-labs/sentinel/sdk/go/otlp"
 )
 
-// The decision_wait suite (manifest-v1.json, 1.4.0) runs through the production log Receiver
+// The decision_wait suite (manifest-v1.json, 1.5.0) runs through the production log Receiver
 // and ProbeClient.DecideFunc. Only ListenConfig.DecisionTimer is injected: `deliver` serves the
 // answer golden in-process from inside the timer, `expire` returns an already-fired channel.
 // Await re-reads the stored answer after its select, so ["deliver","expire"] is deterministic.
+// `close` calls Receiver.Close from inside the timer and returns a channel that never fires.
+// An adapter case with `asks` asks that many times; only the first may arm.
 
 type decisionWaitCase struct {
 	ID        string          `json:"id"`
@@ -37,6 +39,7 @@ type decisionWaitCase struct {
 	Answer                     string   `json:"answer"`
 	BeforeAsk                  []string `json:"before_ask"`
 	OnWait                     []string `json:"on_wait"`
+	Asks                       *string  `json:"asks"`
 	Expected                   struct {
 		Kind                       string  `json:"kind"`
 		DecideCalls                int     `json:"decide_calls"`
@@ -74,7 +77,7 @@ func manifestSuitePath(t *testing.T, kind string) string {
 		} `json:"malformed"`
 	}
 	decodeStrict(t, "manifest-v1.json", &manifest)
-	if manifest.FormatVersion != "1.4.0" {
+	if manifest.FormatVersion != "1.5.0" {
 		t.Fatalf("manifest format_version = %s", manifest.FormatVersion)
 	}
 	path := ""
@@ -99,7 +102,7 @@ func TestDecisionWaitVectors(t *testing.T) {
 		Cases         []decisionWaitCase `json:"cases"`
 	}
 	decodeStrict(t, manifestSuitePath(t, "decision_wait"), &suite)
-	if suite.FormatVersion != "1.2.0" || suite.Kind != "decision_wait" || len(suite.Cases) == 0 {
+	if suite.FormatVersion != "1.5.0" || suite.Kind != "decision_wait" || len(suite.Cases) == 0 {
 		t.Fatal("unsupported decision_wait suite")
 	}
 	for _, vector := range suite.Cases {
@@ -123,6 +126,8 @@ func TestDecisionWaitVectors(t *testing.T) {
 						done := make(chan time.Time, 1)
 						done <- time.Time{}
 						fired = done
+					case "close":
+						_ = receiver.Close()
 					default:
 						t.Fatalf("unknown on_wait step %s", step)
 					}
@@ -153,12 +158,18 @@ func TestDecisionWaitVectors(t *testing.T) {
 					budget := parseUint64(t, *vector.RemainingTransportBudgetNS)
 					request.RemainingTransportBudgetNanoseconds = &budget
 				}
-				result := "error"
-				if response, err := decide(context.Background(), request); err == nil {
-					result = actionToken(response.GetAction())
+				asks := uint64(1)
+				if vector.Asks != nil {
+					asks = parseUint64(t, *vector.Asks)
 				}
-				if result != vector.Expected.Result {
-					t.Errorf("result = %s, want %s", result, vector.Expected.Result)
+				for ask := uint64(0); ask < asks; ask++ {
+					result := "error"
+					if response, err := decide(context.Background(), request); err == nil {
+						result = actionToken(response.GetAction())
+					}
+					if result != vector.Expected.Result {
+						t.Errorf("ask %d: result = %s, want %s", ask+1, result, vector.Expected.Result)
+					}
 				}
 			default:
 				t.Fatalf("unknown via %s", vector.Via)

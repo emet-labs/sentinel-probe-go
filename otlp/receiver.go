@@ -195,7 +195,9 @@ func (r *Receiver) Response(requestID string) (*probev1.DecideResponse, error) {
 //
 //   - A stored response wins at once, before any wait is armed. A refused
 //     DecideResponse for requestID fails at once.
-//   - A budget of zero or less arms no wait and returns missing-decision.
+//   - A budget under 1 ms (zero or less included) has elapsed: it arms no wait
+//     and returns missing-decision (#536). TypeScript and Elixir timers cannot
+//     wait less, and waiting past the budget is worse than failing early.
 //   - Otherwise the waiter is registered, one timer is armed for exactly budget,
 //     and Await blocks until the response arrives, a refusal for requestID
 //     arrives, the timer expires (a timeout error), ctx ends, or Close runs.
@@ -216,7 +218,7 @@ func (r *Receiver) Await(
 		r.mu.Unlock()
 		return nil, errReceiverClosed
 	}
-	if budget <= 0 {
+	if budget < time.Millisecond {
 		r.mu.Unlock()
 		return nil, refuse("missing-decision", requestID)
 	}

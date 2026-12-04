@@ -10,7 +10,7 @@ import (
 	modelv1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/model/v1"
 )
 
-// The filter_store suite (manifest-v1.json, 1.4.0) runs through the production FilterStore.
+// The filter_store suite (manifest-v1.json, 1.5.0) runs through the production FilterStore.
 // Epochs are decimal strings parsed as uint64, so the full unsigned range is exact.
 
 type filterStoreFilter struct {
