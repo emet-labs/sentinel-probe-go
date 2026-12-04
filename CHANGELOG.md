@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `otlp.TakeSealedEpoch` and `otlp.SaveSealedEpoch` keep the sealed Sequence Epoch in a file
+  across a clean restart, so it needs no `rearm-activation` (EME-532).
+
 ### Changed
 
 - `Receiver.Await` treats a remaining Transport Budget under 1 ms as elapsed: it arms no
