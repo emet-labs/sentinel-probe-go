@@ -90,7 +90,7 @@ func loadSequenceSuite(t *testing.T) sequenceSuite {
 		Malformed []json.RawMessage `json:"malformed"`
 	}
 	decodeStrict(t, "manifest-v1.json", &manifest)
-	if manifest.FormatVersion != "1.5.0" {
+	if manifest.FormatVersion != "1.6.0" {
 		t.Fatalf("manifest version %s", manifest.FormatVersion)
 	}
 	var path string
@@ -135,6 +135,7 @@ func TestSequenceCompletenessVectors(t *testing.T) {
 	suite := loadSequenceSuite(t)
 	seen := map[string]bool{}
 	scenarios := 0
+	executed := make([]string, 0, len(suite.Cases))
 	for _, raw := range suite.Cases {
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.DisallowUnknownFields()
@@ -148,10 +149,12 @@ func TestSequenceCompletenessVectors(t *testing.T) {
 		seen[tc.ID] = true
 		if tc.Start != nil {
 			scenarios++
-			t.Run("scenario/"+tc.ID, func(t *testing.T) { runSequenceScenario(t, tc) })
+			if runVector(t, "scenario/"+tc.ID, func(t *testing.T) { runSequenceScenario(t, tc) }) {
+				executed = append(executed, tc.ID)
+			}
 			continue
 		}
-		t.Run("partial_success/"+tc.ID, func(t *testing.T) {
+		passed := runVector(t, "partial_success/"+tc.ID, func(t *testing.T) {
 			if tc.Hex == nil {
 				t.Fatal("case has neither steps nor response_hex")
 			}
@@ -170,10 +173,14 @@ func TestSequenceCompletenessVectors(t *testing.T) {
 				t.Fatalf("rejected %d, %v", rejected, err)
 			}
 		})
+		if passed {
+			executed = append(executed, tc.ID)
+		}
 	}
 	if scenarios == 0 {
 		t.Fatal("no scenario executed")
 	}
+	writeReport(t, "sequence_completeness", "vectors", suite.FormatVersion, executed)
 }
 
 type scenarioClock struct {

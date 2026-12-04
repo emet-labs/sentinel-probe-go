@@ -10,7 +10,7 @@ import (
 	modelv1 "github.com/emet-labs/sentinel/sdk/go/gen/sentinel/model/v1"
 )
 
-// The filter_store suite (manifest-v1.json, 1.5.0) runs through the production FilterStore.
+// The filter_store suite (manifest-v1.json, 1.6.0) runs through the production FilterStore.
 // Epochs are decimal strings parsed as uint64, so the full unsigned range is exact.
 
 type filterStoreFilter struct {
@@ -71,9 +71,10 @@ func TestFilterStoreVectors(t *testing.T) {
 	if suite.FormatVersion != "1.2.0" || suite.Kind != "filter_store" || len(suite.Cases) == 0 {
 		t.Fatal("unsupported filter_store suite")
 	}
+	executed := make([]string, 0, len(suite.Cases))
 	for _, vector := range suite.Cases {
 		vector := vector
-		t.Run(vector.ID, func(t *testing.T) {
+		passed := runVector(t, vector.ID, func(t *testing.T) {
 			var applied *modelv1.EventFilter
 			if vector.Initial != nil {
 				applied = storeFilter(t, vector.Initial)
@@ -119,7 +120,11 @@ func TestFilterStoreVectors(t *testing.T) {
 				}
 			}
 		})
+		if passed {
+			executed = append(executed, vector.ID)
+		}
 	}
+	writeReport(t, "filter_store", "vectors", suite.FormatVersion, executed)
 }
 
 func storeFilter(t *testing.T, fixture *filterStoreFilter) *modelv1.EventFilter {

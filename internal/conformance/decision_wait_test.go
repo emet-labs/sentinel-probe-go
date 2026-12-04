@@ -18,12 +18,14 @@ import (
 	"github.com/emet-labs/sentinel/sdk/go/otlp"
 )
 
-// The decision_wait suite (manifest-v1.json, 1.5.0) runs through the production log Receiver
+// The decision_wait suite (manifest-v1.json, 1.6.0) runs through the production log Receiver
 // and ProbeClient.DecideFunc. Only ListenConfig.DecisionTimer is injected: `deliver` serves the
 // answer golden in-process from inside the timer, `expire` returns an already-fired channel.
 // Await re-reads the stored answer after its select, so ["deliver","expire"] is deterministic.
 // `close` calls Receiver.Close from inside the timer and returns a channel that never fires.
-// An adapter case with `asks` asks that many times; only the first may arm.
+// An adapter case with `asks` asks that many times; only the first may arm. Every delivery's
+// ServeHTTP status is 200 when `expected.delivery` is "accepted", 400 when "refused" (an
+// unspecified action), and no step delivers when it is null.
 
 type decisionWaitCase struct {
 	ID        string          `json:"id"`
@@ -46,6 +48,7 @@ type decisionWaitCase struct {
 		RemainingTransportBudgetNS string  `json:"remaining_transport_budget_ns"`
 		Result                     string  `json:"result"`
 		ArmedWaitNS                *string `json:"armed_wait_ns"`
+		Delivery                   *string `json:"delivery"`
 	} `json:"expected"`
 }
 
@@ -77,7 +80,7 @@ func manifestSuitePath(t *testing.T, kind string) string {
 		} `json:"malformed"`
 	}
 	decodeStrict(t, "manifest-v1.json", &manifest)
-	if manifest.FormatVersion != "1.5.0" {
+	if manifest.FormatVersion != "1.6.0" {
 		t.Fatalf("manifest format_version = %s", manifest.FormatVersion)
 	}
 	path := ""
@@ -102,17 +105,19 @@ func TestDecisionWaitVectors(t *testing.T) {
 		Cases         []decisionWaitCase `json:"cases"`
 	}
 	decodeStrict(t, manifestSuitePath(t, "decision_wait"), &suite)
-	if suite.FormatVersion != "1.5.0" || suite.Kind != "decision_wait" || len(suite.Cases) == 0 {
+	if suite.FormatVersion != "1.6.0" || suite.Kind != "decision_wait" || len(suite.Cases) == 0 {
 		t.Fatal("unsupported decision_wait suite")
 	}
+	executed := make([]string, 0, len(suite.Cases))
 	for _, vector := range suite.Cases {
 		vector := vector
-		t.Run(vector.ID, func(t *testing.T) {
+		passed := runVector(t, vector.ID, func(t *testing.T) {
 			answer, err := os.ReadFile(filepath.Join(fixtureRoot(t), vector.Answer))
 			if err != nil {
 				t.Fatal(err)
 			}
 			var armed []time.Duration
+			var statuses []int
 			var receiver *otlp.Receiver
 			timer := func(budget time.Duration) (<-chan time.Time, func() bool) {
 				armed = append(armed, budget)
@@ -121,7 +126,7 @@ func TestDecisionWaitVectors(t *testing.T) {
 				for _, step := range vector.OnWait {
 					switch step {
 					case "deliver":
-						deliverAnswer(t, receiver, answer)
+						statuses = append(statuses, deliverAnswer(receiver, answer))
 					case "expire":
 						done := make(chan time.Time, 1)
 						done <- time.Time{}
@@ -143,7 +148,7 @@ func TestDecisionWaitVectors(t *testing.T) {
 				if step != "deliver" {
 					t.Fatalf("unknown before_ask step %s", step)
 				}
-				deliverAnswer(t, receiver, answer)
+				statuses = append(statuses, deliverAnswer(receiver, answer))
 			}
 			probe := client.New(client.Config{SourceHandle: "fixture-source"})
 			probe.SetDecisions(receiver)
@@ -181,8 +186,13 @@ func TestDecisionWaitVectors(t *testing.T) {
 			if len(armed) != len(want) || (len(want) == 1 && armed[0] != want[0]) {
 				t.Errorf("armed waits = %v, want %v", armed, want)
 			}
+			assertDelivery(t, vector.Expected.Delivery, statuses)
 		})
+		if passed {
+			executed = append(executed, vector.ID)
+		}
 	}
+	writeReport(t, "decision_wait", "vectors", suite.FormatVersion, executed)
 }
 
 func runDecisionWaitGate(
@@ -260,14 +270,33 @@ func runDecisionWaitGate(
 	}
 }
 
-func deliverAnswer(t *testing.T, receiver *otlp.Receiver, answer []byte) {
-	t.Helper()
+func deliverAnswer(receiver *otlp.Receiver, answer []byte) int {
 	request := httptest.NewRequest(http.MethodPost, "/v1/logs", bytes.NewReader(answer))
 	request.Header.Set("Content-Type", "application/x-protobuf")
 	recorder := httptest.NewRecorder()
 	receiver.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("deliver status = %d", recorder.Code)
+	return recorder.Code
+}
+
+func assertDelivery(t *testing.T, delivery *string, statuses []int) {
+	t.Helper()
+	if delivery == nil {
+		if len(statuses) != 0 {
+			t.Errorf("delivery statuses = %v, want none", statuses)
+		}
+		return
+	}
+	want := http.StatusOK
+	if *delivery == "refused" {
+		want = http.StatusBadRequest
+	}
+	if len(statuses) == 0 {
+		t.Errorf("no delivery, want %s", *delivery)
+	}
+	for _, status := range statuses {
+		if status != want {
+			t.Errorf("delivery status = %d, want %d (%s)", status, want, *delivery)
+		}
 	}
 }
 

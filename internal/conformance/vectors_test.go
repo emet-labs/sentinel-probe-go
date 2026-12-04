@@ -170,6 +170,7 @@ func TestInt128Vectors(t *testing.T) {
 		}
 	}
 	unique(t, ids)
+	writeReport(t, "int128", "vectors", suite.FormatVersion, ids)
 }
 
 func TestManifestSuiteRegistryFailsClosed(t *testing.T) {
@@ -183,7 +184,7 @@ func TestManifestSuiteRegistryFailsClosed(t *testing.T) {
 	}
 	decodeStrict(t, "manifest-v1.json", &manifest)
 	want := []string{"spec_match:spec-match-v1.json", "int128:int128-v1.json", "enforcement_gate:enforcement-gate-v1.json", "otlp_signal:otlp-signal-v1.json", "sequence_completeness:sequence-completeness-v1.json", "decision_wait:decision-wait-v1.json", "filter_store:filter-store-v1.json"}
-	if manifest.FormatVersion != "1.5.0" || len(manifest.Suites) != len(want) {
+	if manifest.FormatVersion != "1.6.0" || len(manifest.Suites) != len(want) {
 		t.Fatal("unsupported manifest")
 	}
 	for index, entry := range manifest.Suites {
@@ -297,6 +298,7 @@ func TestSpecMatchVectors(t *testing.T) {
 		}
 	}
 	unique(t, ids)
+	writeReport(t, "spec_match", "vectors", suite.FormatVersion, ids)
 }
 
 func TestEnforcementGateVectors(t *testing.T) {
@@ -306,9 +308,10 @@ func TestEnforcementGateVectors(t *testing.T) {
 		Cases         []gateCase `json:"cases"`
 	}
 	decodeStrict(t, "enforcement-gate-v1.json", &suite)
+	executed := make([]string, 0, len(suite.Cases))
 	for _, vector := range suite.Cases {
 		vector := vector
-		t.Run(vector.ID, func(t *testing.T) {
+		passed := runVector(t, vector.ID, func(t *testing.T) {
 			var filter *modelv1.EventFilter
 			accepted := map[string]modelv1.FailMode{}
 			if vector.Filter != nil {
@@ -392,7 +395,11 @@ func TestEnforcementGateVectors(t *testing.T) {
 				}
 			}
 		})
+		if passed {
+			executed = append(executed, vector.ID)
+		}
 	}
+	writeReport(t, "enforcement_gate", "vectors", suite.FormatVersion, executed)
 }
 
 type otlpCase struct {
@@ -457,7 +464,7 @@ func TestOtlpSignalVectors(t *testing.T) {
 		Cases         []otlpCase `json:"cases"`
 	}
 	decodeStrict(t, "otlp-signal-v1.json", &suite)
-	if suite.FormatVersion != "1.1.0" || suite.Kind != "otlp_signal" {
+	if suite.FormatVersion != "1.6.0" || suite.Kind != "otlp_signal" {
 		t.Fatal("unsupported otlp_signal suite")
 	}
 	ids := make([]string, 0, len(suite.Cases))
@@ -505,6 +512,13 @@ func TestOtlpSignalVectors(t *testing.T) {
 				t.Fatalf("%s: event filter", vector.ID)
 			}
 		case "decide_response":
+			if vector.Reject {
+				// An unspecified action must reject the whole export (#489).
+				if inbound, err := otlp.DecodeInboundLogs(body); err == nil {
+					t.Fatalf("%s: golden reject was accepted: %v", vector.ID, inbound)
+				}
+				continue
+			}
 			inbound := mustInbound(t, body)
 			if len(inbound.Decisions) != 1 {
 				t.Fatalf("%s: decisions", vector.ID)
@@ -527,6 +541,7 @@ func TestOtlpSignalVectors(t *testing.T) {
 		}
 	}
 	unique(t, ids)
+	writeReport(t, "otlp_signal", "vectors", suite.FormatVersion, ids)
 }
 
 func readConformanceBytes(t *testing.T, relative string) []byte {
