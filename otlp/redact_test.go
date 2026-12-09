@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/emet-labs/sentinel/sdk/go/otlp"
+	"github.com/emet-labs/sentinel-probe-go/otlp"
 )
 
 // leakToken is recognisable in any output that carries it (#717).
